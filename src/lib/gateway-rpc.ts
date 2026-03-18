@@ -68,6 +68,13 @@ export class GatewayRpcClient {
   private readonly token: string;
   private readonly gatewayUrl?: string;
 
+  // Circuit breaker: stop WS spam after repeated device-required / pairing rejections
+  private consecutiveFailures = 0;
+  private circuitOpenUntil = 0;
+  private static readonly MAX_FAILURES_BEFORE_BACKOFF = 2;
+  private static readonly BACKOFF_BASE_MS = 60_000;
+  private static readonly BACKOFF_MAX_MS = 600_000;
+
   constructor(gatewayUrl?: string, token?: string) {
     this.gatewayUrl = gatewayUrl;
     this.token = token ?? getGatewayToken();
@@ -78,6 +85,14 @@ export class GatewayRpcClient {
     params: Record<string, unknown> = {},
     timeout = 15000,
   ): Promise<T> {
+    // Circuit breaker: fail fast if recently rejected
+    if (this.circuitOpenUntil > Date.now()) {
+      throw new GatewayRpcError(
+        `Gateway WS circuit open — recent device-required rejections`,
+        "CIRCUIT_OPEN",
+      );
+    }
+
     await this.connect(timeout);
 
     if (this.supportedMethods.size > 0 && !this.supportedMethods.has(method)) {
@@ -200,8 +215,23 @@ export class GatewayRpcClient {
       if (message.ok) {
         const hello = (message.payload || {}) as GatewayConnectHello;
         this.supportedMethods = new Set(hello.features?.methods || []);
+        this.consecutiveFailures = 0;
+        this.circuitOpenUntil = 0;
         this.connectResolve?.();
       } else {
+        this.consecutiveFailures++;
+        const errCode = isRecord(message.error) ? String(message.error.code || "") : "";
+        const errMsg = isRecord(message.error) ? String(message.error.message || "") : "";
+        if (
+          (errCode === "device-required" || errMsg.includes("device-required") || errMsg.includes("pairing required")) &&
+          this.consecutiveFailures >= GatewayRpcClient.MAX_FAILURES_BEFORE_BACKOFF
+        ) {
+          const backoffMs = Math.min(
+            GatewayRpcClient.BACKOFF_BASE_MS * Math.pow(2, this.consecutiveFailures - GatewayRpcClient.MAX_FAILURES_BEFORE_BACKOFF),
+            GatewayRpcClient.BACKOFF_MAX_MS,
+          );
+          this.circuitOpenUntil = Date.now() + backoffMs;
+        }
         this.connectReject?.(this.normalizeGatewayError(message.error));
       }
       return;
@@ -277,6 +307,14 @@ export class GatewayRpcClient {
 
   private handleSocketClosed(error: Error): void {
     if (this.connectReject) {
+      this.consecutiveFailures++;
+      if (this.consecutiveFailures >= GatewayRpcClient.MAX_FAILURES_BEFORE_BACKOFF) {
+        const backoffMs = Math.min(
+          GatewayRpcClient.BACKOFF_BASE_MS * Math.pow(2, this.consecutiveFailures - GatewayRpcClient.MAX_FAILURES_BEFORE_BACKOFF),
+          GatewayRpcClient.BACKOFF_MAX_MS,
+        );
+        this.circuitOpenUntil = Date.now() + backoffMs;
+      }
       this.connectReject(error);
     }
     for (const [id, pending] of this.pending.entries()) {

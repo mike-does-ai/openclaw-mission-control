@@ -111,6 +111,12 @@ export async function POST(req: Request) {
       headers["Authorization"] = `Bearer ${token}`;
     }
 
+    // Retry logic for transient gateway failures
+    const MAX_RETRIES = 2;
+    const RETRY_DELAY_MS = 1000;
+    let gwRes: Response | null = null;
+    let lastError: unknown = null;
+
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 180_000);
 
@@ -119,38 +125,53 @@ export async function POST(req: Request) {
       req.signal.addEventListener("abort", () => controller.abort(), { once: true });
     }
 
-    let gwRes: Response;
-    try {
-      gwRes = await fetch(`${gwUrl}/v1/responses`, {
-        method: "POST",
-        headers,
-        body: JSON.stringify(orBody),
-        signal: controller.signal,
-      });
-    } catch (err) {
-      clearTimeout(timeout);
-      logError("/api/chat/stream", err, { agentId, phase: "gateway_fetch" });
-      return new Response(
-        JSON.stringify({ error: "gateway_unreachable", message: String(err) }),
-        { status: 502, headers: { "Content-Type": "application/json" } },
-      );
+    for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
+      try {
+        gwRes = await fetch(`${gwUrl}/v1/responses`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify(orBody),
+          signal: controller.signal,
+        });
+      } catch (err) {
+        lastError = err;
+        gwRes = null;
+        if (attempt < MAX_RETRIES) {
+          await new Promise((r) => setTimeout(r, RETRY_DELAY_MS * (attempt + 1)));
+          continue;
+        }
+        clearTimeout(timeout);
+        logError("/api/chat/stream", err, { agentId, phase: "gateway_fetch" });
+        return new Response(
+          JSON.stringify({ error: "gateway_unreachable", message: String(err) }),
+          { status: 502, headers: { "Content-Type": "application/json" } },
+        );
+      }
+
+      if (!gwRes.ok) {
+        const status = gwRes.status;
+        const text = await gwRes.text().catch(() => "");
+        if (status >= 500 && attempt < MAX_RETRIES) {
+          await new Promise((r) => setTimeout(r, RETRY_DELAY_MS * (attempt + 1)));
+          continue;
+        }
+        clearTimeout(timeout);
+        logRequest("/api/chat/stream", gwRes.status, Date.now() - start, { agentId, error: status === 404 ? "endpoint_not_enabled" : "gateway_error" });
+        return new Response(
+          JSON.stringify({
+            error: status === 404 ? "endpoint_not_enabled" : "gateway_error",
+            status,
+            message: text,
+          }),
+          { status, headers: { "Content-Type": "application/json" } },
+        );
+      }
+
+      // Success — break out of retry loop
+      break;
     }
 
-    if (!gwRes.ok) {
-      clearTimeout(timeout);
-      const text = await gwRes.text().catch(() => "");
-      logRequest("/api/chat/stream", gwRes.status, Date.now() - start, { agentId, error: gwRes.status === 404 ? "endpoint_not_enabled" : "gateway_error" });
-      return new Response(
-        JSON.stringify({
-          error: gwRes.status === 404 ? "endpoint_not_enabled" : "gateway_error",
-          status: gwRes.status,
-          message: text,
-        }),
-        { status: gwRes.status, headers: { "Content-Type": "application/json" } },
-      );
-    }
-
-    if (!gwRes.body) {
+    if (!gwRes || !gwRes.body) {
       clearTimeout(timeout);
       return new Response(
         JSON.stringify({ error: "no_stream_body" }),

@@ -138,12 +138,15 @@ export class AutoTransport implements OpenClawClient {
     return this.cli.runCapture(args, timeout);
   }
 
-  gatewayRpc<T>(
+  async gatewayRpc<T>(
     method: string,
     params?: Record<string, unknown>,
     timeout?: number,
   ): Promise<T> {
-    return this.withFallback((c) => c.gatewayRpc<T>(method, params, timeout));
+    // gatewayRpc uses WS on both transports — don't fall back to CLI
+    // (which would also fail with the same WS issue and double error noise)
+    const primary = await this.pick();
+    return primary.gatewayRpc<T>(method, params, timeout);
   }
 
   readFile(path: string): Promise<string> {
